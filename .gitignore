@@ -1,0 +1,10 @@
+.env
+*.pfx
+*.p12
+__pycache__/
+build/
+dist/
+*.spec.bak
+*.log
+packaging/build/
+packaging/dist/

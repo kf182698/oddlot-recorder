@@ -1,0 +1,46 @@
+name: build
+
+# push main：測試＋打包（Actions artifact）；推 v* tag（例如 v1.0.0）：另外建立公開 Release（不需登入即可下載）。
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt
+      - name: Test
+        run: python -m pytest -q
+      - name: Build recorder (PyInstaller, folder mode)
+        working-directory: packaging
+        run: pyinstaller recorder.spec --noconfirm
+      - name: Selftest packaged exe
+        run: packaging\dist\OddlotRecorder\OddlotRecorder.exe --selftest
+      - name: Zip
+        shell: pwsh
+        run: |
+          Copy-Item docs\使用說明-錄製.txt packaging\dist\OddlotRecorder\
+          Compress-Archive -Path packaging\dist\OddlotRecorder -DestinationPath OddlotRecorder-win64.zip
+          Get-FileHash OddlotRecorder-win64.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  OddlotRecorder-win64.zip" } | Out-File -Encoding ascii OddlotRecorder-win64.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OddlotRecorder-win64
+          path: |
+            OddlotRecorder-win64.zip
+            OddlotRecorder-win64.zip.sha256
+      - name: Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" OddlotRecorder-win64.zip OddlotRecorder-win64.zip.sha256 --title "OddlotRecorder ${{ github.ref_name }}" --notes "實單紀錄器：用自己的下單介面做零整股交易時，在旁邊錄下庫存股票的行情與你自己的委託成交，收盤後產生回報包 zip。只看不下單（沒有任何送單、刪單、改單功能）。解壓縮後執行 OddlotRecorder.exe，說明見 使用說明-錄製.txt。"
