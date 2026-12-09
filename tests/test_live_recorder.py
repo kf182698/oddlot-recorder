@@ -313,3 +313,25 @@ def test_run_stops_at_until_and_reconnects_after_drop(tmp_path):
 def test_default_until():
     assert default_until(datetime(2026, 12, 9, 8, 50)) == datetime(2026, 12, 9, 13, 40)
     assert default_until(datetime(2026, 12, 9, 14, 0)) == datetime(2026, 12, 10, 13, 40)
+
+
+# ------------------------------------------------------------------ 金鑰輸入（Windows 傳統主控台 Ctrl+V 只收到 \x16）
+def test_ctrl_v_in_password_prompt_reads_clipboard():
+    from oddlot_recorder.recorder_app import ask_secret, clean_secret
+    key = "K" * 44
+    assert clean_secret("\x16", lambda: key + "\r\n") == key
+    assert clean_secret("  " + key + " \t", lambda: "") == key
+    out: list[str] = []
+    answers = iter(["\x16"])
+    assert ask_secret("API Key：", 10, getpw=lambda p: next(answers), clipboard=lambda: key, out=out.append) == key
+    assert out == ["    已收到 44 個字元"] and key not in "".join(out)
+
+
+def test_short_secret_retries_then_gives_up():
+    from oddlot_recorder.recorder_app import ask_secret
+    out: list[str] = []
+    answers = iter(["\x16", "x", "K" * 44])
+    assert ask_secret("API Key：", 10, getpw=lambda p: next(answers), clipboard=lambda: "", out=out.append) == "K" * 44
+    assert sum("只收到" in o for o in out) == 2
+    with pytest.raises(SystemExit):
+        ask_secret("API Key：", 10, getpw=lambda p: "\x16", clipboard=lambda: "", out=out.append)

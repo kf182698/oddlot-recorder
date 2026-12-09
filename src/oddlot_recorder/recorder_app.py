@@ -36,6 +36,60 @@ def _codes(text: str) -> tuple:
     return tuple(c.strip().upper() for c in text.replace("，", ",").split(",") if c.strip())
 
 
+CTRL_V = "\x16"      # 傳統主控台（conhost）在密碼輸入時按 Ctrl+V 不會貼上，只會收到這 1 個控制字元
+
+
+def read_clipboard() -> str:
+    """讀 Windows 剪貼簿文字（不用 tkinter，直接呼叫 Win32 API）；非 Windows 或失敗回空字串。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32  # type: ignore[attr-defined]
+        user32.GetClipboardData.restype = wintypes.HANDLE
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = wintypes.LPVOID
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        if not user32.OpenClipboard(None):
+            return ""
+        try:
+            handle = user32.GetClipboardData(13)          # CF_UNICODETEXT
+            if not handle:
+                return ""
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def clean_secret(raw: str, clipboard=read_clipboard) -> str:
+    """Ctrl+V 收到的控制字元換成剪貼簿內容，再去掉所有看不見的字元與前後空白。"""
+    if CTRL_V in raw:
+        raw = raw.replace(CTRL_V, clipboard())
+    return "".join(ch for ch in raw if ch.isprintable()).strip()
+
+
+def ask_secret(prompt: str, min_len: int, getpw=getpass.getpass, clipboard=read_clipboard, out=print,
+               tries: int = 3) -> str:
+    """不顯示內容地輸入；只回報收到幾個字元，太短就請對方重新貼上。"""
+    for _ in range(tries):
+        value = clean_secret(getpw(prompt), clipboard)
+        if len(value) >= min_len:
+            out(f"    已收到 {len(value)} 個字元")
+            return value
+        out(f"    只收到 {len(value)} 個字元，不像完整的內容。請先複製，再在這裡按「滑鼠右鍵」或 Ctrl+V 貼上，然後按 Enter。")
+    raise SystemExit(f"{prompt.strip(' ：')}輸入失敗 {tries} 次，請重新開啟程式")
+
+
 def ask_inputs(from_env: bool, extra: tuple) -> RecorderInputs:
     if from_env:      # 開發測試用
         inp = RecorderInputs(api_key=os.environ.get("SHIOAJI_API_KEY", ""),
@@ -46,13 +100,13 @@ def ask_inputs(from_env: bool, extra: tuple) -> RecorderInputs:
         if not inp.api_key or not inp.secret_key:
             raise SystemExit("--from-env 需要環境變數 SHIOAJI_API_KEY／SHIOAJI_SECRET_KEY")
         return inp
-    print("請輸入你自己的永豐 API 金鑰（輸入時畫面不會顯示，貼上後按 Enter；本程式不會存檔）")
-    api_key = getpass.getpass("  API Key：").strip()
-    secret = getpass.getpass("  Secret Key：").strip()
+    print("請輸入你自己的永豐 API 金鑰（輸入時畫面不會顯示；複製後在這裡按滑鼠右鍵或 Ctrl+V 貼上，再按 Enter；本程式不會存檔）")
+    api_key = ask_secret("  API Key：", 10)
+    secret = ask_secret("  Secret Key：", 10)
     proxy = input("Proxy（沒有就直接按 Enter）：").strip()
     print("憑證（.pfx）：查庫存與你的委託成交紀錄需要，強烈建議提供（只在這台電腦使用，不會存檔、不會寄出）")
     ca_path = _clean_path(input("  .pfx 憑證路徑（例如 C:\\ekey\\551\\身分證字號\\S\\Sinopac.pfx）："))
-    ca_pw = getpass.getpass("  憑證密碼：") if ca_path else ""
+    ca_pw = ask_secret("  憑證密碼：", 1) if ca_path else ""
     more = _codes(input("除了庫存以外，還要錄哪些股票？（代號用逗號分隔，沒有就直接按 Enter）："))
     return RecorderInputs(api_key, secret, proxy, False, True, ca_path, ca_pw, extra_codes=tuple(extra) + more)
 
@@ -79,6 +133,9 @@ def selftest() -> int:
             return 1
         except BlockedOperation:
             pass
+    if not isinstance(read_clipboard(), str):
+        print("selftest 失敗：讀剪貼簿")
+        return 1
     print(f"selftest OK：OddlotRecorder {RECORDER_VERSION}（只看不下單）、shioaji {getattr(sj, '__version__', '?')}")
     return 0
 
