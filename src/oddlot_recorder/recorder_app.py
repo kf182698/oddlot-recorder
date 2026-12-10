@@ -28,6 +28,23 @@ def recorder_root() -> Path:
     return (Path(base) / "OddlotRecorder" if base else Path.home() / ".oddlot_recorder")
 
 
+REPORT_DIR_HINT = r"%USERPROFILE%\OddlotRecorder\回報包"
+
+
+def report_dir() -> Path:
+    """每天的回報包都另存到這個固定資料夾（使用者資料夾底下的 OddlotRecorder／回報包），方便找、方便寄。"""
+    return Path.home() / "OddlotRecorder" / "回報包"
+
+
+def show_in_explorer(path: Path) -> None:
+    if os.name == "nt":
+        try:
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", str(path)])   # 開資料夾並選取這個檔，直接拖進信件即可
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _clean_path(p: str) -> str:
     return p.strip().strip('"').strip("'")
 
@@ -175,8 +192,10 @@ def main(argv: list[str] | None = None) -> int:
         return selftest()
     if args.rebuild is not None:
         import shioaji as sj
-        path = build_bundle(args.rebuild, header(getattr(sj, "__version__", "?")) + ["（由 --rebuild 重建）"], Redactor())
+        path = build_bundle(args.rebuild, header(getattr(sj, "__version__", "?")) + ["（由 --rebuild 重建）"], Redactor(),
+                            dest=report_dir())
         print(f"回報包：{path}")
+        show_in_explorer(path)
         _pause()
         return 0
 
@@ -220,14 +239,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"最後查詢失敗（不影響已錄的資料）：{red(str(exc))}")
     try:
-        path = rec.build_bundle(header(getattr(sj, "__version__", "?")))
+        path = rec.build_bundle(header(getattr(sj, "__version__", "?")), dest=report_dir())
         print(f"\n回報包：{path}")
-        print("請把這個 zip 檔寄回（內容已遮蔽身分證、帳號、金鑰、IP）。")
-        if os.name == "nt":
-            try:
-                os.startfile(str(path.parent))  # type: ignore[attr-defined]  # 開啟資料夾方便附加
-            except Exception:  # noqa: BLE001
-                pass
+        print(f"（每天的回報包都放在同一個資料夾：{REPORT_DIR_HINT}，在檔案總管網址列貼上即可打開）")
+        print("請把這個 zip 檔附加在信件寄回（內容已遮蔽身分證、帳號、金鑰、IP）。")
+        show_in_explorer(path)
     except Exception as exc:  # noqa: BLE001
         print(f"回報包產生失敗：{red(str(exc))}\n可稍後用 OddlotRecorder.exe --rebuild \"{out_dir}\" 重建。")
     if reader.is_alive():

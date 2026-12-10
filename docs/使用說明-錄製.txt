@@ -1,4 +1,4 @@
-實單紀錄器 OddlotRecorder 使用說明（v1.0.1：只看不下單）
+實單紀錄器 OddlotRecorder 使用說明（v1.0.2：只看不下單）
 ====================================
 
 這是什麼：
@@ -20,7 +20,7 @@
 - 你自己的憑證 .pfx 檔與密碼：查庫存與委託成交紀錄需要，強烈建議提供。
   （常見位置：C:\ekey\551\身分證字號\S\Sinopac.pfx）
 
-【執行】（建議 08:50 前開啟，盤中不要關）
+【執行】（建議 08:30 前開啟：盤前 08:30 起掛的單也要錄到；盤中不要關）
 1. 把整個 OddlotRecorder 資料夾解壓縮到桌面或任何資料夾（不需要安裝）。
 2. 雙擊 OddlotRecorder.exe，在黑色視窗依序輸入：
    - API Key、Secret Key：輸入時畫面不會顯示，用 Ctrl+V 或滑鼠右鍵貼上後按 Enter。
@@ -35,19 +35,27 @@
 5. 結束：13:40 自動結束；要提早結束請在黑色視窗輸入 q 再按 Enter（或按 Ctrl+C）。
    結束時會自動產生回報包，並打開所在資料夾。
 
-【回報包】
-- 位置：%LOCALAPPDATA%\OddlotRecorder\日期_時間\OddlotRecord_日期_時間.zip
-  （在檔案總管網址列貼上 %LOCALAPPDATA%\OddlotRecorder 即可打開）
-- 要寄回的就是這個 zip（通常幾百 KB 以內）。同一個資料夾裡的 quotes.jsonl.gz 是全天完整行情，
-  檔案較大，不需要寄；如果被要求才寄。
+【回報包】（v1.0.2 起每天固定放在同一個資料夾）
+- 位置：%USERPROFILE%\OddlotRecorder\回報包\OddlotRecord_日期_時間.zip
+  （在檔案總管網址列貼上 %USERPROFILE%\OddlotRecorder\回報包 按 Enter 即可打開；
+   結束時程式也會自動打開這個資料夾並選好今天的檔案，直接拖進信件附件即可）
+- 每天寄回「當天日期」那一個 zip（通常 1～3 MB）。
+- 原始資料（含全天完整行情 quotes.jsonl.gz，檔案較大、不需要寄）在 %LOCALAPPDATA%\OddlotRecorder\日期_時間\。
 - 內容：
-  report.txt          報告（庫存變化、你的委託與成交、成交當下的零整價差、可能的零整配對、已實現損益）
-  user_orders.jsonl   你的委託／成交明細（已遮蔽）
-  positions.jsonl     庫存變化
+  report.txt           報告：依交易日分開的下單模式摘要（每檔零整成交與價差估算、委託成交率與刪單時間、
+                       掛價位置、成交當下價差、補另一腳的時間、時段分布、每 10 分鐘彙總）、庫存變化、已實現損益
+  user_orders.jsonl    你的委託／成交明細（已遮蔽）
+  positions.jsonl      庫存變化
   context_quotes.jsonl 每次委託／成交前後 2 分鐘的五檔與成交
-  minute_spreads.csv  每檔每分鐘的零股／整股買賣一與兩個方向的價差
-  timeline.jsonl      程式事件紀錄
-  summary.json        摘要
+  minute_spreads.csv   每檔每分鐘的零股／整股買賣一與兩個方向的價差
+  timeline.jsonl       程式事件紀錄
+  summary.json         摘要
+- 登入時程式會順便查到「前一交易日」的委託成交紀錄，報告會另外列一段（那一天沒有當下行情）。
+
+【每天的操作（建議）】
+1. 08:30 前雙擊 OddlotRecorder.exe，輸入金鑰、憑證（每天都要輸入，程式不存檔）。
+2. 照常交易，黑色視窗不要關。
+3. 13:40 自動結束 → 資料夾自動打開、今天的 zip 已選好 → 拖進信件寄回。
 
 【程式中途當掉或被關掉】
 - 已錄的資料都還在資料夾裡。重新雙擊 OddlotRecorder.exe 會開一個新資料夾繼續錄。

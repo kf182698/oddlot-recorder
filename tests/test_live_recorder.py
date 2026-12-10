@@ -262,9 +262,10 @@ def test_bundle_redacted_with_context_and_pairs(tmp_path):
         csv_text = z.read("minute_spreads.csv").decode()
     for bad in (PERSON, ACCOUNT, SECRET, "KEY-0000-1111", "pw-998877", "1.2.3.4", "X0001", "9A95"):
         assert bad not in blob, bad
-    assert "零股先" in report and "整股買" in report             # 粗略配對
-    assert "開始 3000 → 結束 3000" in report
-    assert "損益 37（" in report
+    assert "2026-12-09 下單模式分析" in report and "賣零買整 配對 1,000 股" in report
+    assert "補整股延遲 中位 14 秒（快 5、慢 22）" in report   # 零股 09:30:03／09:30:20 各 500 股 → 整股 09:30:25
+    assert "09:30  整股買 0筆/1@21.410；零股賣 1筆/1,000@21.500" in report
+    assert "00878：1 筆、損益合計 37 元" in report
     assert len(ctx) == 3 and all(abs(r["e"] - t) <= 150 for r in ctx)
     assert "00878,09:30" in csv_text
 
@@ -335,3 +336,11 @@ def test_short_secret_retries_then_gives_up():
     assert sum("只收到" in o for o in out) == 2
     with pytest.raises(SystemExit):
         ask_secret("API Key：", 10, getpw=lambda p: "\x16", clipboard=lambda: "", out=out.append)
+
+
+def test_order_lines_collapse_identical():
+    from oddlot_recorder.analysis import order_lines
+    base = dict(kind="order", op="New", code="00953B", lot="Common", action="Buy", qty=1, price=9.56, ts=T0.timestamp())
+    evs = [dict(base, ordno=f"o{i}") for i in range(5)] + [dict(base, ordno="x", price=9.55)]
+    lines = order_lines(evs, limit=10)
+    assert len(lines) == 2 and lines[0].endswith("×5 筆")

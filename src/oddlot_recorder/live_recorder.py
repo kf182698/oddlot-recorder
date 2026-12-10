@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
+from .analysis import day_analysis, pnl_lines, split_days, ten_minute_lines
 from .costs import CostParams, breakeven_ticks
 from .market import fmt_price, instrument_kind, ticks_between, to_cents
 from .redact import Redactor, scrub_patterns
@@ -307,6 +308,7 @@ class LiveRecorder:
         self._last_records = -1e9
         self._last_positions = -1e9
         self.errors: dict[str, str] = {}
+        self.n_ingested = 0
 
     # ------------------------------------------------------------ 紀錄
     def note(self, level: str, text: str, code: str = "") -> None:
@@ -483,7 +485,10 @@ class LiveRecorder:
         r, o = self.books.get((code, False), Book()), self.books.get((code, True), Book())
         kind = instrument_kind(code)
         m = {"round_bid1": fmt_price(r.bid1) if r.bid1 else "", "round_ask1": fmt_price(r.ask1) if r.ask1 else "",
-             "odd_bid1": fmt_price(o.bid1) if o.bid1 else "", "odd_ask1": fmt_price(o.ask1) if o.ask1 else ""}
+             "odd_bid1": fmt_price(o.bid1) if o.bid1 else "", "odd_ask1": fmt_price(o.ask1) if o.ask1 else "",
+             # 買一／賣一掛單量（整股＝張、零股＝股）：用來分析排隊位置與吃價時機
+             "round_bid1_v": r.bid_v[0] if r.bid_v else 0, "round_ask1_v": r.ask_v[0] if r.ask_v else 0,
+             "odd_bid1_v": o.bid_v[0] if o.bid_v else 0, "odd_ask1_v": o.ask_v[0] if o.ask_v else 0}
         if r.ask1 and o.bid1:
             m["sobr_ticks"] = ticks_between(r.ask1, o.bid1, kind)
         if r.bid1 and o.ask1:
@@ -508,6 +513,9 @@ class LiveRecorder:
         self.events_f(e)
         if e["code"] and e["code"] not in self.contracts:
             self.add_codes([e["code"]])
+        self.n_ingested += 1
+        if self.n_ingested > 30:          # 時間軸只記前 30 筆，證明收得到；完整明細在 user_orders.jsonl
+            return
         lot = LOT_LABEL.get(str(e.get("lot")), str(e.get("lot")))
         side = "買" if e.get("action") == "Buy" else "賣"
         what = "成交" if e["kind"] == "deal" else OP_LABEL.get(str(e.get("op")), str(e.get("op")))
@@ -640,8 +648,8 @@ class LiveRecorder:
             f.close()
 
     # ------------------------------------------------------------ 回報包
-    def build_bundle(self, header: list[str]) -> Path:
-        return build_bundle(self.out, header, self.redact, summary=self._summary())
+    def build_bundle(self, header: list[str], dest: Path | None = None) -> Path:
+        return build_bundle(self.out, header, self.redact, summary=self._summary(), dest=dest)
 
     def _summary(self) -> dict:
         with self._lock:
@@ -685,82 +693,43 @@ def _windows(events: list[dict], pad: float) -> dict[str, list[tuple[float, floa
     return per
 
 
-def _pairs(deals: list[dict]) -> list[str]:
-    """粗略配對：同一檔「盤中零股」與「整股」反方向的成交，間隔 30 分鐘內。"""
-    lines = []
-    odd = [d for d in deals if d.get("lot") == "IntradayOdd"]
-    rnd = [d for d in deals if d.get("lot") == "Common"]
-    used: set[int] = set()
-    for o in odd:
-        for i, r in enumerate(rnd):
-            if i in used or r.get("code") != o.get("code") or r.get("action") == o.get("action"):
-                continue
-            to, tr = o.get("ts") or o.get("recv") or 0, r.get("ts") or r.get("recv") or 0
-            if abs(tr - to) <= 1800:
-                used.add(i)
-                first = "零股先" if to <= tr else "整股先"
-                lines.append(f"{o['code']} 零股{'賣' if o.get('action') == 'Sell' else '買'} {o.get('qty')} 股 @{o.get('price')}"
-                             f"（{hms(to)}）↔ 整股{'買' if r.get('action') == 'Buy' else '賣'} {r.get('qty')} 張 @{r.get('price')}"
-                             f"（{hms(tr)}）：{first}，相隔 {abs(tr - to):.0f} 秒")
-                break
-    return lines
-
-
 def report_text(header: list[str], s: dict, events: list[dict], positions: list[dict]) -> str:
+    started = str(s.get("started", ""))[:10]
     L = list(header)
-    L.append(f"環境：{'正式（實單，只看不下單）' if s.get('live') else '模擬（開發測試用）'}")
-    L.append(f"開始：{s.get('started', '')}")
+    L.append(f"環境：{'正式（實單，只看不下單）' if s.get('live') else '模擬（開發測試用）'}；開始錄製：{s.get('started', '')}")
     codes = s.get("codes", {})
     L.append(f"錄製標的 {len(codes)} 檔：" + "、".join(f"{c} {n}".strip() for c, n in codes.items()))
     if s.get("skipped"):
         L.append("未錄製（超過上限或找不到合約）：" + "、".join(s["skipped"]))
-    deals = [e for e in events if e.get("kind") == "deal"]
-    orders = [e for e in events if e.get("kind") == "order"]
-    src = {}
-    for e in events:
-        for x in e.get("sources", []):
-            src[x] = src.get(x, 0) + 1
-    L += ["", "== 資料來源 ==",
-          f"你的委託回報 {len(orders)} 筆、成交 {len(deals)} 筆（委託回報即時收到 {src.get('callback', 0)} 筆、定時查詢 {src.get('records', 0)} 筆）",
-          f"庫存變化 {len(positions)} 筆；已實現損益 {len(s.get('pnl', []))} 筆；連線中斷 {s.get('downs', 0)} 次"]
     if s.get("errors"):
         L.append("查詢錯誤：" + "；".join(f"{k}：{v}" for k, v in s["errors"].items()))
-    if not events:
+    L.append(f"連線中斷 {s.get('downs', 0)} 次；庫存變化紀錄 {len(positions)} 筆")
+    days = split_days(events)
+    L += ["", "== 摘要 =="]
+    if not days:
         L.append("※ 沒有收到任何委託／成交回報。若今天有下單，請另外附上下單介面的成交明細截圖，並以下方庫存變化為準。")
-    L += ["", "== 庫存（股） =="]
+    for d, evs in days.items():
+        n_deal = sum(1 for e in evs if e.get("kind") == "deal")
+        L.append(f"{d}{'（今天，即時回報＋當下行情）' if d == started else '（前一交易日，登入時查到的紀錄，無行情）'}："
+                 f"委託事件 {len(evs) - n_deal}、成交 {n_deal}")
     fp, lp = s.get("first_positions", {}), s.get("last_positions", {})
-    for c in sorted(set(fp) | set(lp)):
+    allc = set(fp) | set(lp)
+    changed = [c for c in sorted(allc) if fp.get(c, {}).get("quantity", 0) != lp.get(c, {}).get("quantity", 0)]
+    L += ["", f"== 庫存變化（股；{len(allc)} 檔中 {len(changed)} 檔有變動） =="]
+    for c in changed:
         a, b = fp.get(c, {}).get("quantity", 0), lp.get(c, {}).get("quantity", 0)
-        L.append(f"{c} {codes.get(c, '')}：開始 {a} → 結束 {b}（{b - a:+d}）")
-    L += ["", "== 你的成交（時間依交易所回報） =="]
-    for d in sorted(deals, key=lambda e: e.get("ts") or e.get("recv") or 0):
-        m = d.get("market", {})
-        L.append(f"{hms(d.get('ts') or d.get('recv'))} {d.get('code')} {LOT_LABEL.get(str(d.get('lot')), d.get('lot'))}"
-                 f"{'買' if d.get('action') == 'Buy' else '賣'} {d.get('qty')} @{d.get('price')}"
-                 f"｜當下 整股 {m.get('round_bid1', '')}/{m.get('round_ask1', '')}、零股 {m.get('odd_bid1', '')}/{m.get('odd_ask1', '')}"
-                 f"、賣零買整 {m.get('sobr_ticks', '—')} tick、買零賣整 {m.get('bosr_ticks', '—')} tick")
-    L += ["", "== 你的委託（新單／刪單／改價） =="]
-    for o in sorted(orders, key=lambda e: e.get("ts") or e.get("recv") or 0):
-        L.append(f"{hms(o.get('ts') or o.get('recv'))} {o.get('code')} {OP_LABEL.get(str(o.get('op')), o.get('op'))} "
-                 f"{LOT_LABEL.get(str(o.get('lot')), o.get('lot'))}{'買' if o.get('action') == 'Buy' else '賣'} "
-                 f"{o.get('qty')} @{o.get('price')} {o.get('price_type', '')}/{o.get('order_type', '')}"
-                 f"{'（' + o['op_msg'] + '）' if o.get('op_msg') else ''}")
-    pairs = _pairs(deals)
-    L += ["", "== 可能的零整配對（同檔、零股與整股反方向、30 分鐘內；僅供參考） =="] + (pairs or ["（無）"])
-    L += ["", "== 已實現損益（券商當日資料） =="]
-    for p in s.get("pnl", []):
-        L.append(f"{p.get('code')} 數量 {p.get('quantity')} 價格 {p.get('price')} 損益 {p.get('pnl')}（報酬率欄位 {p.get('pr_ratio')}）")
-    if not s.get("pnl"):
-        L.append("（無）")
-    L += ["", "== 行情筆數 =="]
-    for k, n in sorted(s.get("quote_counts", {}).items()):
-        c, b, q = k.split("|")
-        L.append(f"{c} {'零股' if b == 'odd' else '整股'}{'五檔' if q == 'q' else '成交'}：{n}")
+        L.append(f"{c} {codes.get(c, '')}：開始 {a:,} → 結束 {b:,}（{b - a:+,}）")
+    L += ["", "== 當日已實現損益（券商資料，依代號加總） =="] + pnl_lines(s.get("pnl", []))
+    for d, evs in days.items():
+        L += ["", "=" * 70, f"== {d} 下單模式分析 ==", "=" * 70]
+        L += day_analysis(evs, live_today=(d == started))
+        L += ["", f"【7】{d} 每 10 分鐘彙總"] + ten_minute_lines(evs)
     L += ["", "本報告與附檔不含金鑰、密碼、身分證字號、帳號、IP；委託書號只保留雜湊。"]
     return "\n".join(L) + "\n"
 
 
-def build_bundle(out: Path, header: list[str], redact: Redactor, summary: dict | None = None) -> Path:
+def build_bundle(out: Path, header: list[str], redact: Redactor, summary: dict | None = None,
+                 dest: Path | None = None) -> Path:
     """產生回報包 zip（只放已遮蔽的檔案；全部內容最後再過一次遮蔽與身分證格式檢查）。"""
     if summary is None:
         p = out / "summary.json"
@@ -787,13 +756,21 @@ def build_bundle(out: Path, header: list[str], redact: Redactor, summary: dict |
         "summary.json": json.dumps({k: v for k, v in summary.items() if k != "minutes_csv"}, ensure_ascii=False, indent=1),
     }
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = out / f"OddlotRecord_{stamp}.zip"
+    path = out / f"OddlotRecord_{stamp}.zip"          # 檔名＝產生日期時間（每天一個，寄回最新那個）
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for name, text in files.items():
             safe = redact(text)
             if scrub_patterns(safe) != safe:          # 雙重保險：還有身分證／IP 格式就整份遮掉再放
                 safe = scrub_patterns(safe)
             z.writestr(name, safe)
+    if dest is not None:                                # 另存一份到固定的「回報包」資料夾，每天都在同一個地方
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            target = dest / path.name
+            target.write_bytes(path.read_bytes())
+            return target
+        except OSError:
+            log.warning("copy bundle to %s failed", dest, exc_info=True)
     return path
 
 
