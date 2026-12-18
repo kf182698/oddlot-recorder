@@ -19,19 +19,20 @@ import hashlib
 import io
 import json
 import logging
+import re
 import secrets
 import threading
 import time
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .analysis import day_analysis, pnl_lines, split_days, ten_minute_lines
 from .costs import CostParams, breakeven_ticks
 from .market import fmt_price, instrument_kind, ticks_between, to_cents
-from .redact import Redactor, scrub_patterns
+from .redact import Redactor
 from .safe_client import WatchOnlyClient
 
 log = logging.getLogger("oddlot_recorder")
@@ -728,9 +729,91 @@ def report_text(header: list[str], s: dict, events: list[dict], positions: list[
     return "\n".join(L) + "\n"
 
 
+TZ8 = timezone(timedelta(hours=8))
+BUNDLE_FORMAT = "oddlot-record/2"
+_DIGIT2LETTER = str.maketrans("0123456789", "ghijklmnop")
+# 寄出前自我檢查：看起來像個資的格式（身分證、IP、email、手機、10 碼以上連續數字）
+_LOOKS_SENSITIVE = {
+    "身分證": re.compile(r"(?<![A-Za-z0-9])[A-Z][1289]\d{8}(?![0-9])"),
+    "IP": re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])"),
+    "email": re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"),
+    "手機": re.compile(r"(?<!\d)09\d{8}(?!\d)"),
+    "長數字": re.compile(r"\d{10,}"),
+}
+
+
+def sensitive_hits(text: str) -> dict[str, int]:
+    return {k: n for k, p in _LOOKS_SENSITIVE.items() if (n := len(p.findall(text)))}
+
+
+def _mask_sensitive(text: str) -> str:
+    for p in _LOOKS_SENSITIVE.values():
+        text = p.sub("＊", text)
+    return text
+
+
+def _clock(ts: Any) -> str:
+    """epoch → 「HH:MM:SS.fff」（台灣時間）；回報包不放 10 位數的 epoch。"""
+    try:
+        return datetime.fromtimestamp(float(ts), TZ8).strftime("%H:%M:%S.%f")[:12]
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _day_of(ts: Any) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts), TZ8).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _token(v: Any) -> str:
+    """委託書號／序號的雜湊碼改成全英文字母（避免剛好是 09 開頭的 10 碼數字，被誤認成電話）。"""
+    return str(v or "").lower().translate(_DIGIT2LETTER)
+
+
+def bundle_lines(summary: dict, events: list[dict], positions: list[dict], quotes: list[dict]) -> list[dict]:
+    """回報包唯一的資料檔：一行一筆，k＝meta／ev（委託成交）／pos（庫存）／q（前後 2 分鐘行情）／m（每分鐘價差）。
+    只放當天的交易內容，不放成本價、已實現損益、程式事件、epoch 與原始雜湊碼。"""
+    day = str(summary.get("started", ""))[:10]
+    qty = lambda d: {c: int((v or {}).get("quantity", 0) or 0) for c, v in (d or {}).items()}
+    rows: list[dict] = [{"k": "meta", "format": BUNDLE_FORMAT, "version": _version(), "date": day,
+                         "live": bool(summary.get("live")), "started": str(summary.get("started", ""))[11:],
+                         "codes": summary.get("codes", {}), "skipped": summary.get("skipped", []),
+                         "first_qty": qty(summary.get("first_positions")), "last_qty": qty(summary.get("last_positions")),
+                         "downs": summary.get("downs", 0), "errors": len(summary.get("errors", {}) or {})}]
+    for e in events:
+        t = e.get("ts") or e.get("recv")
+        if day and _day_of(t) != day:                       # 前一交易日的紀錄不放（只留在本機報告）
+            continue
+        r = {"k": "ev"} | {k: v for k, v in e.items() if k not in ("ts", "recv", "ordno", "seqno", "exseq")}
+        r["ts"], r["recv"] = _clock(e.get("ts")), _clock(e.get("recv"))
+        for k in ("ordno", "seqno", "exseq"):
+            if e.get(k):
+                r[k] = _token(e[k])
+        rows.append(r)
+    for p in positions:
+        rows.append({"k": "pos", "t": p.get("t") or _clock(p.get("e")), "code": p.get("code"),
+                     "quantity": p.get("quantity", 0), "yd_quantity": p.get("yd_quantity", 0)})
+    for q in quotes:
+        rows.append({"k": "q", "t": _clock(q.get("e"))} | {k: v for k, v in q.items() if k != "e"})
+    for m in csv.DictReader(io.StringIO(summary.get("minutes_csv", "") or "")):
+        rows.append({"k": "m"} | dict(m))
+    return rows
+
+
+def _version() -> str:
+    try:
+        from . import __version__
+        return __version__
+    except ImportError:          # pragma: no cover
+        return "?"
+
+
 def build_bundle(out: Path, header: list[str], redact: Redactor, summary: dict | None = None,
                  dest: Path | None = None) -> Path:
-    """產生回報包 zip（只放已遮蔽的檔案；全部內容最後再過一次遮蔽與身分證格式檢查）。"""
+    """產生回報包：zip 裡只有 1 個資料檔（data_日期.jsonl）。報告（report.txt）只存在本機給自己看，不放進 zip。
+    全部內容先過遮蔽，再做「像個資的格式」自我檢查；有命中就遮掉並在畫面提示。"""
     if summary is None:
         p = out / "summary.json"
         summary = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
@@ -739,35 +822,35 @@ def build_bundle(out: Path, header: list[str], redact: Redactor, summary: dict |
     events = _load_jsonl(out / "user_orders.jsonl")
     positions = _load_jsonl(out / "positions.jsonl")
     wins = _windows(events + [{"code": p.get("code"), "recv": p.get("e")} for p in positions], CONTEXT_S)
-    ctx = io.StringIO()
-    n_ctx = 0
-    for rec in QuoteLog.read(out / "quotes.jsonl.gz"):
-        ws = wins.get(rec.get("c"))
-        if ws and any(a <= rec.get("e", 0) <= b for a, b in ws):
-            ctx.write(json.dumps(rec, separators=(",", ":")) + "\n")
-            n_ctx += 1
-    files = {
-        "report.txt": report_text(header, summary, events, positions),
-        "user_orders.jsonl": "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + ("\n" if events else ""),
-        "positions.jsonl": (out / "positions.jsonl").read_text(encoding="utf-8") if (out / "positions.jsonl").exists() else "",
-        "timeline.jsonl": (out / "timeline.jsonl").read_text(encoding="utf-8") if (out / "timeline.jsonl").exists() else "",
-        "minute_spreads.csv": summary.get("minutes_csv", ""),
-        "context_quotes.jsonl": ctx.getvalue(),
-        "summary.json": json.dumps({k: v for k, v in summary.items() if k != "minutes_csv"}, ensure_ascii=False, indent=1),
-    }
+    quotes = [rec for rec in QuoteLog.read(out / "quotes.jsonl.gz")
+              if (ws := wins.get(rec.get("c"))) and any(a <= rec.get("e", 0) <= b for a, b in ws)]
+    report = redact(report_text(header, summary, events, positions))
+    (out / "report.txt").write_text(report, encoding="utf-8")
+
+    day = str(summary.get("started", ""))[:10].replace("-", "") or datetime.now().strftime("%Y%m%d")
+    data = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n"
+                   for r in bundle_lines(summary, events, positions, quotes))
+    data = redact(data)
+    hits = sensitive_hits(data)
+    if hits:                                             # 理論上不會發生；發生就遮掉並提示
+        log.warning("bundle self-check hits %s", hits)
+        data = _mask_sensitive(data)
+    (out / "bundle_check.txt").write_text(
+        "回報包自我檢查（身分證／IP／email／手機／10 碼以上數字）：" + (f"發現並遮蔽 {hits}" if hits else "沒有發現") + "\n",
+        encoding="utf-8")
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = out / f"OddlotRecord_{stamp}.zip"          # 檔名＝產生日期時間（每天一個，寄回最新那個）
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        for name, text in files.items():
-            safe = redact(text)
-            if scrub_patterns(safe) != safe:          # 雙重保險：還有身分證／IP 格式就整份遮掉再放
-                safe = scrub_patterns(safe)
-            z.writestr(name, safe)
-    if dest is not None:                                # 另存一份到固定的「回報包」資料夾，每天都在同一個地方
+        z.writestr(f"data_{day}.jsonl", data)
+    if dest is not None:                                # 另存到固定的「回報包」資料夾；報告放子資料夾（自己看，不用寄）
         try:
             dest.mkdir(parents=True, exist_ok=True)
             target = dest / path.name
             target.write_bytes(path.read_bytes())
+            rdir = dest / "報告（自己看，不用寄）"
+            rdir.mkdir(exist_ok=True)
+            (rdir / f"報告_{stamp}.txt").write_text(report, encoding="utf-8")
             return target
         except OSError:
             log.warning("copy bundle to %s failed", dest, exc_info=True)

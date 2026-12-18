@@ -242,7 +242,9 @@ def main(argv: list[str] | None = None) -> int:
         path = rec.build_bundle(header(getattr(sj, "__version__", "?")), dest=report_dir())
         print(f"\n回報包：{path}")
         print(f"（每天的回報包都放在同一個資料夾：{REPORT_DIR_HINT}，在檔案總管網址列貼上即可打開）")
-        print("請把這個 zip 檔附加在信件寄回（內容已遮蔽身分證、帳號、金鑰、IP）。")
+        print("請只寄這個 zip 檔（裡面只有 1 個資料檔：當天委託成交、庫存張數、前後 2 分鐘行情；"
+              "不含身分證、帳號、姓名、金鑰、IP、成本價、損益）。")
+        print("報告放在同一個資料夾的「報告（自己看，不用寄）」，不必附加。")
         show_in_explorer(path)
     except Exception as exc:  # noqa: BLE001
         print(f"回報包產生失敗：{red(str(exc))}\n可稍後用 OddlotRecorder.exe --rebuild \"{out_dir}\" 重建。")

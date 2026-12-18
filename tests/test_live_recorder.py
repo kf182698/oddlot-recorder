@@ -251,23 +251,48 @@ def test_bundle_redacted_with_context_and_pairs(tmp_path):
     api.cb["order"](DEAL, ev_deal(lot="IntradayOdd", qty=500, seq="S2", ts=t + 20))
     api.cb["order"](DEAL, ev_deal(lot="Common", action="Buy", price=21.41, qty=1, ordno="X2", seq="S3", ts=t + 25))
     rec.finish()
-    path = rec.build_bundle(["測試標頭"])
+    path = rec.build_bundle(["測試標頭"], dest=tmp_path / "dest")
     with zipfile.ZipFile(path) as z:
-        names = set(z.namelist())
-        assert {"report.txt", "user_orders.jsonl", "positions.jsonl", "timeline.jsonl", "minute_spreads.csv",
-                "context_quotes.jsonl", "summary.json"} <= names
-        blob = "".join(z.read(n).decode("utf-8") for n in names)
-        report = z.read("report.txt").decode("utf-8")
-        ctx = [json.loads(x) for x in z.read("context_quotes.jsonl").decode().splitlines()]
-        csv_text = z.read("minute_spreads.csv").decode()
+        names = z.namelist()
+        assert names == ["data_20261209.jsonl"]        # 只有 1 個資料檔
+        blob = z.read(names[0]).decode("utf-8")
+    rows = [json.loads(x) for x in blob.splitlines()]
+    report = (tmp_path / "rec" / "report.txt").read_text(encoding="utf-8")
+    assert list((tmp_path / "dest" / "報告（自己看，不用寄）").glob("報告_*.txt"))
     for bad in (PERSON, ACCOUNT, SECRET, "KEY-0000-1111", "pw-998877", "1.2.3.4", "X0001", "9A95"):
         assert bad not in blob, bad
+    from oddlot_recorder.live_recorder import sensitive_hits
+    assert sensitive_hits(blob) == {}                               # 沒有像電話／email／10 碼以上數字的內容
+    assert "@" not in blob
+    kinds = {r["k"] for r in rows}
+    assert {"meta", "ev", "pos", "q", "m"} <= kinds
+    meta = rows[0]
+    assert meta["k"] == "meta" and meta["date"] == "2026-12-09" and meta["format"] == "oddlot-record/2"
+    evs = [r for r in rows if r["k"] == "ev"]
+    assert all(isinstance(r["ts"], str) and r["ts"].startswith("09:30") for r in evs)
+    assert all(r["ordno"].isalpha() for r in evs if r.get("ordno"))
+    assert not any("pnl" in r or "price" in r for r in rows if r["k"] in ("meta", "pos"))   # 不放損益、成本價
+    ctx = [r for r in rows if r["k"] == "q"]
+    assert len(ctx) == 3 and all(r["t"].startswith("09:2") or r["t"].startswith("09:3") for r in ctx)
+    assert any(r["k"] == "m" and r["code"] == "00878" and r["minute"] == "09:30" for r in rows)
     assert "2026-12-09 下單模式分析" in report and "賣零買整 配對 1,000 股" in report
     assert "補整股延遲 中位 14 秒（快 5、慢 22）" in report   # 零股 09:30:03／09:30:20 各 500 股 → 整股 09:30:25
     assert "09:30  整股買 0筆/1@21.410；零股賣 1筆/1,000@21.500" in report
     assert "00878：1 筆、損益合計 37 元" in report
-    assert len(ctx) == 3 and all(abs(r["e"] - t) <= 150 for r in ctx)
-    assert "00878,09:30" in csv_text
+
+
+def test_bundle_drops_previous_day_records_and_masks_lookalikes(tmp_path):
+    from oddlot_recorder.live_recorder import bundle_lines, sensitive_hits, _token
+    assert _token("0912345678").isalpha()
+    s = {"started": "2026-12-09 07:50:00", "live": True, "codes": {"00878": "x"},
+         "first_positions": {"00878": {"quantity": 3000, "price": 21.0}}, "last_positions": {}}
+    prev = (T0 - timedelta(days=1)).timestamp()
+    rows = bundle_lines(s, [{"kind": "deal", "code": "00878", "ts": prev, "ordno": "0912345678"},
+                            {"kind": "deal", "code": "00878", "ts": T0.timestamp(), "ordno": "0912345678"}], [], [])
+    evs = [r for r in rows if r["k"] == "ev"]
+    assert len(evs) == 1 and evs[0]["ordno"] == "gphijklmno"
+    assert rows[0]["first_qty"] == {"00878": 3000}
+    assert sensitive_hits("call 0912345678 or a@b.com 1797562294.1") == {"email": 1, "手機": 1, "長數字": 2}
 
 
 def test_rebuild_from_folder_after_crash(tmp_path):
@@ -279,7 +304,8 @@ def test_rebuild_from_folder_after_crash(tmp_path):
     rec.build_bundle(["x"])
     p = build_bundle(tmp_path / "rec", ["重建"], Redactor())       # 用存好的 summary.json 重建
     with zipfile.ZipFile(p) as z:
-        assert "重建" in z.read("report.txt").decode() and PERSON not in z.read("summary.json").decode()
+        assert len(z.namelist()) == 1 and PERSON not in z.read(z.namelist()[0]).decode()
+    assert "重建" in (tmp_path / "rec" / "report.txt").read_text(encoding="utf-8")
 
 
 def test_quote_log_readable_while_open(tmp_path):
