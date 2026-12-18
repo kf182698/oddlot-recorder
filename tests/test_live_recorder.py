@@ -269,11 +269,12 @@ def test_bundle_redacted_with_context_and_pairs(tmp_path):
     meta = rows[0]
     assert meta["k"] == "meta" and meta["date"] == "2026-12-09" and meta["format"] == "oddlot-record/2"
     evs = [r for r in rows if r["k"] == "ev"]
-    assert all(isinstance(r["ts"], str) and r["ts"].startswith("09:30") for r in evs)
+    from oddlot_recorder.live_recorder import _clock
+    assert all(isinstance(r["ts"], str) and r["ts"][:5] == _clock(t)[:5] for r in evs)   # 時分秒（台灣時間）
     assert all(r["ordno"].isalpha() for r in evs if r.get("ordno"))
     assert not any("pnl" in r or "price" in r for r in rows if r["k"] in ("meta", "pos"))   # 不放損益、成本價
     ctx = [r for r in rows if r["k"] == "q"]
-    assert len(ctx) == 3 and all(r["t"].startswith("09:2") or r["t"].startswith("09:3") for r in ctx)
+    assert len(ctx) == 3 and all(_clock(t - 150) <= r["t"] <= _clock(t + 150) for r in ctx)
     assert any(r["k"] == "m" and r["code"] == "00878" and r["minute"] == "09:30" for r in rows)
     assert "2026-12-09 下單模式分析" in report and "賣零買整 配對 1,000 股" in report
     assert "補整股延遲 中位 14 秒（快 5、慢 22）" in report   # 零股 09:30:03／09:30:20 各 500 股 → 整股 09:30:25
